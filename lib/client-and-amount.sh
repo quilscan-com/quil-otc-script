@@ -22,6 +22,10 @@ site_get() {
   curl -q -fsS --globoff --proto '=http,https' --connect-timeout 5 --max-time 10 "$SITE$1"
 }
 
+api_get() {
+  curl -q -fsS --globoff --proto '=https' --connect-timeout 5 --max-time 10 "$API$1"
+}
+
 json_scalar() {
   local matches
   matches=$(printf '%s\n' "$1" | tr '\r\n' ' ' |

@@ -29,7 +29,7 @@ order_address() {
 
 show_quote() {
   local response price estimate min
-  response=$(site_get /otc/api/quote 2>/dev/null) || response=''
+  response=$(api_get /otc/api/quote 2>/dev/null) || response=''
   min=$(json_scalar "$response" min_quil '"[0-9]+"|[0-9]+') || min=$MIN_QUIL
   if [[ -n $response ]] &&
     price=$(json_scalar "$response" usdt_per_quil '"[0-9]+(\.[0-9]+)?"|[0-9]+(\.[0-9]+)?'); then

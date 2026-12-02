@@ -270,7 +270,7 @@ class SellerTests(unittest.TestCase):
         self.assertFalse(self.calls("shield"))
         requests = (self.home / "curl.log").read_text().splitlines()
         self.assertEqual([line.split()[-1] for line in requests],
-                         [f"{SITE}/otc/seller/latest.json", f"{SITE}/otc/api/quote"])
+                         [f"{SITE}/otc/seller/latest.json", "https://api-otc.quilscan.com/otc/api/quote"])
 
     def sell_and_read(self, value, env=None):
         terminal = self.start(coins=(30000,), env=env)
@@ -387,7 +387,7 @@ class SellerTests(unittest.TestCase):
         self.choose(terminal)
         terminal.wait("The operation did not complete")
         output = terminal.finish(1)
-        for value in ("qclient: 2.1.0.25.122", "Script: 0.1.22", "Step: balance",
+        for value in ("qclient: 2.1.0.25.122", "Script: 0.1.23", "Step: balance",
                       "System:", "Error: balance incomplete: confidential coins unavailable: node is unavailable",
                       "support@quilscan.com", "[redacted]"):
             self.assertIn(value, output)

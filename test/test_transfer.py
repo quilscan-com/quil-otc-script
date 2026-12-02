@@ -283,6 +283,6 @@ class TransferTests(unittest.TestCase):
 
     def test_script_version_0_1_22(self):
         terminal = self.start()
-        terminal.wait("Quilscan OTC · Sell QUIL · 0.1.22")
+        terminal.wait("Quilscan OTC · Sell QUIL · 0.1.23")
         self.choose(terminal)
         terminal.finish()

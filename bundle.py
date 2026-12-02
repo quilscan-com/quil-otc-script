@@ -16,7 +16,7 @@ def main():
     script = b"".join((root / "lib" / name).read_bytes() for name in sources)
     if args.check:
         if not target.exists() or script != target.read_bytes():
-            parser.exit(1, "Regenerate the seller script with python3 tools/otc-seller/bundle.py\n")
+            parser.exit(1, "Regenerate the seller script with bundle.py\n")
         return
     with tempfile.TemporaryDirectory(dir=root) as directory:
         staged = Path(directory) / target.name

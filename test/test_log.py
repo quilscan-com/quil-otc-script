@@ -52,7 +52,7 @@ class LogTests(unittest.TestCase):
         text = log.read_text()
         self.assert_tail(output, log)
         self.assert_clean(text)
-        for value in ("quil-OTC seller script 0.1.22", "system: ", "qclient: 2.1.0.25.122",
+        for value in ("quil-OTC seller script 0.1.23", "system: ", "qclient: 2.1.0.25.122",
                       "step 1/6 start: Check qclient", "step 6 end (",
                       "menu: How much do you want to sell? -> option 2",
                       "qclient scan balance: exit 0,", "qclient chain transfer: exit 0,",
