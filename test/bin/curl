@@ -1,0 +1,12 @@
+#!/bin/bash
+printf '%s\n' "$*" >> "$HOME/curl.log"
+case "$*" in
+  *'/otc/seller/latest.json')
+    [ "${LATEST:-}" != down ] || exit 22
+    printf '{"version":"%s","sha256":"abc"}\n' "${LATEST:-0.1.22}" ;;
+  *'/otc/api/quote')
+    [ "${QUOTE:-}" != down ] || exit 22
+    printf '{\n  "usdt_per_quil": "0.02",\n  "min_quil": "%s",\n  "advisory_max_quil": 1000000\n}\n' "${QUOTE_MIN:-10000}" ;;
+  *)
+    exit 90 ;;
+esac

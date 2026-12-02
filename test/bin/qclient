@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+import time
+
+from scan_failures import REWARD_ERROR, fail_scan
+
+HOME = Path.home()
+QUIL = HOME / ".quilibrium"
+CLIENT_CONFIG = QUIL / "qclient-config.yaml"
+UNITS = 8_000_000_000
+INPUT_ERROR = "Error: cannot fund transfer within the input limit"
+OPERATION = "0x" + "d" * 64
+QUIL_TOKEN = "0x11558584af7017a9bfd1ff1864302d643fbe58c62dcf90cbcd8fde74a26794d9"
+KEY = "123456789abcdef0" * 14 + "1234"
+CONFIG = "profile: some-wallet-config-content"
+
+
+def fixture_wallet(path, key=KEY):
+    path.mkdir(parents=True)
+    (path / "config.yml").write_text(
+        f"{CONFIG}\np2p:\n  peerPrivKey: {key or chr(39) * 2}\n"
+    )
+    (path / "keys.yml").write_text("q-onion-key: initialized\n" if key else "null:\n")
+
+
+def amount(units):
+    return f"{units // UNITS}.{units % UNITS * 125:012d}"
+
+
+def hold_result(action):
+    if os.environ.get("FAKE_HOLD_RESULT") == action:
+        sys.stdout.flush()
+        time.sleep(30)
+
+
+def hold_transfer(parent):
+    while parent != 1 and os.getppid() == parent:
+        time.sleep(0.05)
+
+
+def emit_scan_progress(state, state_path, key):
+    calls = state.get("scan_progress", {}).get(key)
+    if not calls:
+        return
+    for delay, pages, records, kind in calls.pop(0):
+        time.sleep(delay)
+        print(f"confidential scan: {pages} pages, {records} {kind} in 17 s; still reading", file=sys.stderr, flush=True)
+    state_path.write_text(json.dumps(state))
+
+
+def check_command(wallet, operation):
+    return shlex.join([sys.argv[0], "token", "inclusion", operation,
+                       "--config", str(wallet), "--public-rpc", "--wait", "600"])
+
+
+def submitted_transfer(wallet, operation):
+    return "\n".join([
+        "Confidential transfer submitted; the node's GLOBAL head was frame 1134940.",
+        f"  operation:   {operation}",
+        f"  application: {QUIL_TOKEN} (QUIL)",
+        "  shard:       chosen as it executes: the live shard its bundle hash designates, "
+        "any shard if that one holds it too long (node logs: bundle=dddddddd)",
+        "  creates:     2 coins; a coin's address exists once the operation executes",
+        f"Not committed yet. Check with: {check_command(wallet, operation)}",
+    ])
+
+
+def main(args):
+    state_path = HOME / "chain.json"
+    state = json.loads(state_path.read_text())
+    with (HOME / "calls.jsonl").open("a") as log:
+        log.write(json.dumps(args) + "\n")
+    assert args[0] == "--signature-check=false"
+    assert args.count("--signature-check=false") == 1
+    args = args[1:]
+
+    if args == ["--version"]:
+        print(f"qclient {state.get('version', '2.1.0.25.122')}")
+        return 0
+    if args[:2] == ["config", "set-custom-rpc"]:
+        assert args[2:] == ["public.quilscan.com:443"]
+        CLIENT_CONFIG.parent.mkdir(exist_ok=True)
+        CLIENT_CONFIG.write_text('customRpc: "public.quilscan.com:443"\n')
+        return 0
+    if args[:3] == ["node", "config", "create"]:
+        fixture_wallet(QUIL / "configs" / args[3], "")
+        return 0
+    if args[:2] == ["key", "create"]:
+        path = QUIL / "configs" / args[args.index("--network") + 1]
+        (path / "keys.yml").write_text("otc-placeholder: initialized\n")
+        return 0
+
+    assert args[0] == "token"
+    assert "--public-rpc" in args
+    assert "public.quilscan.com:443" in CLIENT_CONFIG.read_text()
+    assert KEY not in " ".join(args)
+    coins = state["coins"]
+    legacy = state["legacy"]
+    action = args[1]
+    parent = os.getppid()
+    emit_scan_progress(state, state_path, action)
+    delays = dict(item.split("=") for item in os.environ.get("FAKE_DELAY", "").split(",") if item)
+    if action in delays:
+        (HOME / "qclient.pid").write_text(str(os.getpid()))
+        time.sleep(float(delays[action]))
+    indexing = dict(item.split("=") for item in os.environ.get("FAKE_INDEXING", "").split(",") if item)
+    if action in indexing:
+        counter = HOME / f"indexing-{action}"
+        seen = int(counter.read_text()) if counter.exists() else 0
+        if indexing[action] == "always" or seen < int(indexing[action]):
+            counter.write_text(str(seen + 1))
+            busy = ("Unavailable: coin scan: this node is still indexing its stored records once after an upgrade "
+                    "(578607539 walked so far); coins and escrows can be listed when it finishes, retry in a few minutes")
+            prefix = 'claimable rewards unavailable: not found: no key with id "q-prover-key"; ' if action == "balance" else ""
+            print(f"Error: balance incomplete: {prefix}confidential coins unavailable: scan stopped at page 1 after 0 coins "
+                  f"in 0 pages: no node serving application 0x{'a' * 64} answered this node: 3 peers declined: "
+                  f"1x {busy}; 1x {busy}; 1x {busy}; a scan only reads, so nothing is lost: run it again", file=sys.stderr)
+            return 1
+    if "--config" in args:
+        wallet = Path(args[args.index("--config") + 1])
+        assert (wallet / "config.yml").is_file()
+    else:
+        assert action == "legacy" and args[args.index("--ed448-pub") + 1] == KEY[114:]
+    if fail_scan(args, state, state_path, OPERATION):
+        return 1
+    total = sum(coins.values())
+    if action == "inclusion":
+        wait = int(args[args.index("--wait") + 1])
+        operation = args[2]
+        transfer = state.get("transfer_operation") == operation
+        if transfer and wait:
+            transfer_row = (HOME / "quil-otc-backup/transfer-state.tsv").read_text().split("\t")
+            assert transfer_row[3:5] == [operation, "submitted"]
+        key = "transfer_inclusion" if transfer and wait else "inclusion"
+        outcomes = state.get(key) or [state["transfer_outcome"] if transfer else "unsupported"]
+        outcome = outcomes[0]
+        if len(outcomes) > 1:
+            state[key] = outcomes[1:]
+            state_path.write_text(json.dumps(state))
+        if outcome == "unsupported":
+            print("error: unrecognized subcommand 'inclusion'\n\nUsage: qclient token <COMMAND>", file=sys.stderr)
+            return 2
+        if outcome == "confirmed":
+            print("The operation committed in GLOBAL frame 1134950.")
+            hold_result(action)
+            return 0
+        if outcome == "rejected":
+            print("Error: the operation was rejected by the global commit in GLOBAL frame 1134950: "
+                  "input coin already spent; it spent and created nothing", file=sys.stderr)
+            return 1
+        if outcome == "config-error":
+            print("Error: could not open the wallet configuration", file=sys.stderr)
+            return 1
+        if outcome == "noanswer":
+            print("Error: the node did not answer for the decision: cannot reach the node at "
+                  "public.quilscan.com:443 (customRpc in the qclient config): connect public.quilscan.com:443: "
+                  "transport error: tcp connect error: Connection refused (os error 61). Check this host's "
+                  "network access, or read through a running node with --read-rpc <its listenGrpcMultiaddr>",
+                  file=sys.stderr)
+            return 1
+        if outcome == "malformed":
+            print("Error: malformed decision record: invalid argument: spend entry: malformed decision", file=sys.stderr)
+            return 1
+        if outcome == "network-error":
+            print("Error: network connection reset", file=sys.stderr)
+            return 1
+        if outcome == "unknown-output":
+            print("Unexpected response", file=sys.stderr)
+            return 1
+        if outcome in {"pendingwait", "pending-current", "pending-no-head"}:
+            head = "" if outcome == "pending-no-head" else " (GLOBAL head 1134940)"
+            message = (f"the operation is not committed after {wait} s{head}: a shard has not executed it yet, "
+                       "or refused it (a refused operation leaves no record and spends nothing). Check again "
+                       f"with: {check_command(wallet, operation)}")
+            if wait:
+                print(f"Error: {message}", file=sys.stderr)
+                return 1
+            print(f"Not decided yet: {message}")
+            return 0
+        print("Not decided yet: GLOBAL head 1134940 has no decision for this operation.")
+        return 0
+    if action == "legacy":
+        if not legacy:
+            print("Legacy coins: none (the listing has no coin under the key or peer-id owners)")
+        else:
+            print("0x" + "f" * 64 + " 100.000000000000 QUIL (800000000000 base units, key owner, shielded)")
+            for address, units in legacy.items():
+                print(f"{address} {amount(units)} QUIL ({units} base units, key owner)")
+            value = sum(legacy.values())
+            print(f"{amount(value)} QUIL ({value} base units) across {len(legacy)} unshielded legacy coins (1 already shielded)")
+            print("Shielding active at GLOBAL head 1134936.")
+        return 0
+    if action == "balance":
+        assert "-v" in args
+        if state.get("failure") == "unknown":
+            print("Error: balance incomplete: confidential coins unavailable: something new went wrong", file=sys.stderr)
+            return 1
+        if state.get("failure") == "balance":
+            print("Confidential coins: unavailable")
+            print("Error: balance incomplete: confidential coins unavailable: node is unavailable")
+            print(f"Error: raw value {KEY}")
+            print(f"Error: YAML config at line 1: {CONFIG}")
+            print(f"  peerPrivKey: {KEY}")
+            print(CONFIG)
+            return 1
+        keystore = wallet / "keys.yml"
+        if "q-onion-key" not in keystore.read_text():
+            keystore.write_text(keystore.read_text() + "q-onion-key: initialized\n")
+            print(f"Created q-onion-key, the wallet key of this config, in keystore {keystore}, which predates wallet keys.", file=sys.stderr)
+        print("Claimable rewards: unavailable")
+        print("Scanning confidential coins...", file=sys.stderr)
+        print(f"Confidential QUIL coins: {amount(total)} QUIL ({total} base units) in {len(coins)} coins reported unspent by the configured node (not a finalized balance)")
+        if state.get("reward_error"):
+            print(REWARD_ERROR, file=sys.stderr)
+            return 1
+        return 0
+    if action == "coins":
+        assert "-v" in args
+        print(f"{len(coins)} unspent coins, {amount(total)} QUIL ({total} base units), reported unspent by the configured node:")
+        for address, units in coins.items():
+            print(f"{address} {units}")
+        return 0
+
+    assert "-y" in args and args[args.index("--wait") + 1] == ("0" if action == "transfer" else "3600")
+    assert args[args.index("--max-fee") + 1] == "800000000"
+    if action == "shield":
+        assert legacy[args[2]] == int(args[3])
+        stages = dict(item.split("=") for item in os.environ.get("FAKE_SHIELD_DELAY", "").split(",") if item)
+        if stages:
+            time.sleep(float(stages.get("prepare", 0)))
+            if "witnesses" in stages:
+                print("Waiting for the node to prepare spend witnesses...", file=sys.stderr, flush=True)
+                time.sleep(float(stages["witnesses"]))
+            if "rebuild" in stages:
+                print("The fee rose while proving; re-quoting and proving again.", flush=True)
+                time.sleep(float(stages["rebuild"]))
+            print("Confidential shield submitted.", flush=True)
+            if "submitted" in stages:
+                print(f"  operation:   0x{'d' * 64}", flush=True)
+                time.sleep(float(stages["submitted"]))
+            if "unknown" in stages:
+                time.sleep(float(stages["unknown"]))
+                return 1
+        plan = state.get("shield_plan") or []
+        mode = plan.pop(0) if plan else {"shield-rejected": "rejected", "shield-pending": "pending"}.get(state.get("failure"), "ok")
+        state["shield_plan"] = plan
+        state_path.write_text(json.dumps(state))
+        if mode in {"no-id", "pause-before-id", "pause-after-id"}:
+            print("Confidential shield submitted.", flush=True)
+            if mode == "pause-after-id":
+                print(f"  operation:   0x{'d' * 64}", flush=True)
+            if mode.startswith("pause-"):
+                (HOME / "shield-submitted.pid").write_text(str(os.getpgrp()))
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if mode == "pause-before-id" and (HOME / "resume-shield").exists():
+                        print(f"  operation:   0x{'d' * 64}", flush=True)
+                        print("Error: the shield is not committed after 3600 s", file=sys.stderr)
+                        break
+                    time.sleep(0.05)
+            return 1
+        if mode == "exit":
+            operation = "0x" + hashlib.sha256(args[2].encode()).hexdigest()
+            print("Confidential shield submitted; the node's GLOBAL head was frame 4.")
+            print(f"  operation:   {operation}")
+            print("Waiting up to 3600 s for the global commit to decide it...")
+            print("thread 'main' panicked at src/stream.rs:88:5:", file=sys.stderr)
+            print(f"  peerPrivKey: {KEY}", file=sys.stderr)
+            print("connection reset by peer", file=sys.stderr)
+            if not state.get("stale"):
+                del legacy[args[2]]
+                coins[args[2]] = int(args[3]) - 16_000
+                state_path.write_text(json.dumps(state))
+            return 101
+        if mode == "lost":
+            print("Error: connection refused before submit", file=sys.stderr)
+            return 1
+        if mode in {"rejected", "pending"}:
+            state["failure"] = "shield-" + mode
+            operation = "0x" + "d" * 64
+            print("Confidential shield submitted; the node's GLOBAL head was frame 4.")
+            print(f"  operation:   {operation}")
+            print("  application: 0x" + "a" * 64)
+            print("Waiting up to 3600 s for the global commit to decide it...")
+            sys.stdout.flush()
+            if state["failure"] == "shield-rejected":
+                print("Error: the shield was rejected by the global commit in GLOBAL frame 5: "
+                      "input coin already spent; it spent and created nothing", file=sys.stderr)
+                hold_result(action)
+            else:
+                print(f"Error: the shield is not committed after 3600 s (GLOBAL head 9): no decision yet. "
+                      f"Check again with: qclient token inclusion {operation} --public-rpc --config {wallet} --wait 600",
+                      file=sys.stderr)
+            print(f"  peerPrivKey: {KEY}", file=sys.stderr)
+            return 1
+        del legacy[args[2]]
+        coins[args[2]] = int(args[3]) - 16_000
+    elif action == "merge":
+        addresses = args[2:args.index("--wait")]
+        assert len(addresses) in range(2, 5)
+        assert addresses == sorted(coins, key=lambda coin: (-coins[coin], coin))[:len(addresses)]
+        coins["0x" + "e" * 64] = sum(coins.pop(coin) for coin in addresses) - 2000
+    elif action == "transfer":
+        assert "-v" in args
+        assert len(args[2]) == 9700
+        sent = int(args[3])
+        fee = 16000
+        print(f"Estimated fee: {amount(fee)} QUIL ({fee} base units for 420 bytes of state growth; "
+              "snapshot frame 320; 14545 at the snapshot plus 10% for fee-vote movement before inclusion)")
+        if state.get("failure") in {"after-submit", "only-submitted"}:
+            if state["failure"] == "after-submit":
+                print(submitted_transfer(wallet, OPERATION), flush=True)
+                print(INPUT_ERROR, file=sys.stderr)
+                return 1
+            state.update(transfer_operation=OPERATION, transfer_outcome="noanswer")
+            state_path.write_text(json.dumps(state))
+            print(submitted_transfer(wallet, OPERATION))
+            return 0
+        if sent + fee > total:
+            print("Error: insufficient node-reported unspent funds", file=sys.stderr)
+            return 1
+        if sent + fee > sum(sorted(coins.values(), reverse=True)[:4]):
+            print(INPUT_ERROR, file=sys.stderr)
+            return 1
+        mode = os.environ.get("FAKE_TRANSFER_MODE")
+        if mode == "no-id":
+            print("Confidential transfer submitted.")
+            return 0
+        progress = ""
+        if mode and mode not in {"quiet", "label", "id-hard"}:
+            stages = dict(item.split("=") for item in os.environ.get("FAKE_TRANSFER_DELAY", "").split(",") if item)
+            (HOME / "qclient.pid").write_text(str(os.getpid()))
+            time.sleep(float(stages.get("prepare", 0)))
+            if mode == "exit-127":
+                return 127
+            if mode == "pre-submit-failure":
+                print("Error: connection refused before submit", file=sys.stderr)
+                return 1
+            witnesses = "Waiting for the node to prepare spend witnesses..."
+            rebuild = "The fee rose while proving; re-quoting and proving again. (fee changed while preparing transaction)"
+            if os.environ.get("FAKE_TRANSFER_BATCH"):
+                progress = f"{witnesses}\n{rebuild}\n"
+            else:
+                if "transfer:witnesses" in state.get("scan_progress", {}):
+                    witnesses = "Rebuilding spend witnesses from a full coin scan; the node is not told which coins this spends."
+                print(witnesses, file=sys.stderr, flush=True)
+                emit_scan_progress(state, state_path, "transfer:witnesses")
+                time.sleep(float(stages.get("witnesses", 0)))
+                print(rebuild, flush=True)
+                emit_scan_progress(state, state_path, "transfer:rebuilding")
+                time.sleep(float(stages.get("rebuild", 0)))
+        state.update(transfer_operation=OPERATION,
+                     transfer_outcome={"timeout": "pendingwait", "rejected": "rejected"}.get(mode, "confirmed"))
+        state_path.write_text(json.dumps(state))
+        if mode in {"quiet", "label", "id-hard"}:
+            (HOME / "qclient.pid").write_text(str(os.getpid()))
+            if mode == "label":
+                print("Confidential transfer submitted.", flush=True)
+            (HOME / "accepted").touch()
+            if mode == "id-hard":
+                proceed = HOME / "print-id"
+                while os.getppid() == parent and not proceed.exists():
+                    time.sleep(0.02)
+                if not proceed.exists():
+                    return 1
+                print(submitted_transfer(wallet, OPERATION), flush=True)
+                (HOME / "printed-id").touch()
+            hold_transfer(parent)
+            return 1
+        print(progress + submitted_transfer(wallet, OPERATION), flush=True)
+        emit_scan_progress(state, state_path, "transfer:submitted")
+        if os.environ.get("FAKE_HOLD_RESULT") == "transfer":
+            hold_transfer(parent)
+        if mode:
+            time.sleep(float(stages.get("submitted", 0)))
+        return 0
+    else:
+        raise AssertionError(args)
+    state_path.write_text(json.dumps(state))
+    print(f"Confidential {action} submitted.")
+    print(f"  operation:   0x{'d' * 64}")
+    if action == "shield":
+        print("The shield to this wallet (f46612b1fa40) committed in GLOBAL frame 1134945.")
+        hold_result(action)
+    else:
+        print(f"The {action} committed in GLOBAL frame 1134945.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
